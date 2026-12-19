@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ticketing</title>
+<style>
+:root{--bg:#f2f4f8;--fg:#141a26;--mut:#5b6577;--card:#fff;--bd:#d5dae3;--pri:#0e6b62;--onpri:#fff;--ok:#0a7a3d;--warn:#9a5b00;--err:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#10151d;--fg:#e8ecf3;--mut:#98a2b3;--card:#19202b;--bd:#2c3646;--pri:#4fd1c1;--onpri:#06231f;--ok:#52c98a;--warn:#e5a63c;--err:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;padding:12px 16px;background:var(--card);border-bottom:1px solid var(--bd)}
+header b{font-size:18px;margin-right:auto}
+a{color:var(--pri)}nav a{margin-right:14px;text-decoration:none}
+main{max-width:560px;margin:0 auto;padding:8px 16px 40px}
+h2{font-size:20px;margin:20px 0 8px}h3{font-size:15px;margin:18px 0 4px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:4px 16px 16px;margin:16px 0}
+label{display:block;margin:12px 0 4px;color:var(--mut);font-size:14px}
+input,select,button{font:inherit;width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)}
+button{margin-top:14px;border:0;background:var(--pri);color:var(--onpri);font-weight:600;cursor:pointer}
+button.alt{background:none;border:1px solid var(--pri);color:var(--pri)}button:disabled{opacity:.5}
+:focus-visible{outline:2px solid var(--pri);outline-offset:2px}
+.msg{padding:10px 12px;border:1px solid currentColor;border-radius:8px;margin-top:14px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}.mut{color:var(--mut)}
+.tk{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:10px 0;text-align:center}
+.tk img{width:220px;height:220px;image-rendering:pixelated;background:#fff;border-radius:8px}
+.tk code{display:block;margin-top:12px;padding-top:12px;border-top:2px dashed var(--bd);font-size:12px;word-break:break-all}
+video{width:100%;margin-top:14px;border-radius:12px;background:#000}
+</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+</head>
+<body>
+<header><b>Ticketing</b><nav id="nav"></nav><span id="who"></span></header>
+<main id="app"></main>
+<noscript>Cần bật JavaScript để sử dụng trang này.</noscript>
+<script type="module">
+import {CFG} from './config.js';
+const $=s=>document.querySelector(s),S=sessionStorage,TID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-\d{1,2}$/;
+const redirect=location.origin+'/';
+const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const rnd=n=>b64u(crypto.getRandomValues(new Uint8Array(n)));
+const el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e};
+const card=(t,...k)=>el('section',{className:'card'},el('h2',{textContent:t}),...k);
+const lab=(t,i)=>el('div',{},el('label',{textContent:t}),i);
+const show=(o,c,t)=>{o.className='msg '+c;o.textContent=t};
+const nm=id=>(CFG.events.find(e=>e.id===id)||{}).name||id;
+const evOpts=()=>CFG.events.map(e=>el('option',{value:e.id,textContent:e.name+' ('+e.id+')'}));
+
+/* ---- Đăng nhập Cognito (Authorization code + PKCE) ---- */
+async function getToken(body){
+  const r=await fetch(CFG.cognitoDomain+'/oauth2/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:CFG.clientId,...body})});
+  if(!r.ok)throw new Error('token');
+  const t=await r.json(),old=JSON.parse(S.getItem('tk')||'{}');
+  S.setItem('tk',JSON.stringify({id:t.id_token,rf:t.refresh_token||old.rf,exp:Date.now()+t.expires_in*1000}));
+}
+async function login(){
+  const v=rnd(48),st=rnd(16);S.setItem('pkce',JSON.stringify({v,st}));
+  const ch=b64u(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v)));
+  location.href=CFG.cognitoDomain+'/oauth2/authorize?'+new URLSearchParams({response_type:'code',client_id:CFG.clientId,redirect_uri:redirect,scope:'openid email profile',state:st,code_challenge:ch,code_challenge_method:'S256'});
+}
+async function callback(){
+  const q=new URLSearchParams(location.search),code=q.get('code');
+  if(!code)return;
+  const p=JSON.parse(S.getItem('pkce')||'{}');S.removeItem('pkce');
+  history.replaceState(null,'',location.pathname+location.hash);
+  if(q.get('state')!==p.st)return;
+  await getToken({grant_type:'authorization_code',code,redirect_uri:redirect,code_verifier:p.v});
+}
+let refreshing;
+async function idToken(){
+  const t=JSON.parse(S.getItem('tk')||'null');
+  if(!t)return null;
+  if(t.exp-Date.now()>60000)return t.id;
+  if(!t.rf)return null;
+  refreshing??=getToken({grant_type:'refresh_token',refresh_token:t.rf}).finally(()=>refreshing=null);
+  try{await refreshing}catch{S.removeItem('tk');return null}
+  return JSON.parse(S.getItem('tk')).id;
+}
+function claims(){
+  const t=JSON.parse(S.getItem('tk')||'null');if(!t)return null;
+  try{return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(t.id.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0))))}catch{return null}
+}
+function logout(){S.clear();location.href=CFG.cognitoDomain+'/logout?'+new URLSearchParams({client_id:CFG.clientId,logout_uri:redirect})}
+
+/* ---- Gọi API ---- */
+async function api(path,body){
+  const t=await idToken();
+  if(!t){S.removeItem('tk');render();return {s:401,j:{}}}
+  let r;
+  try{r=await fetch(CFG.apiBase+path,{method:'POST',headers:{Authorization:t,'Content-Type':'application/json'},body:JSON.stringify(body)})}catch{return {s:0,j:{}}}
+  let j={};try{j=await r.json()}catch{}
+  return {s:r.status,j};
+}
+const hist=()=>JSON.parse(localStorage.getItem('bk.'+claims().sub)||'[]');
+const saveHist=h=>localStorage.setItem('bk.'+claims().sub,JSON.stringify(h.slice(0,30)));
+
+/* ---- Trang đặt vé ---- */
+let attempt=null; // giữ bookingId khi thử lại để không bị trừ vé hai lần
+function pageBook(){
+  const sel=el('select',{},...evOpts()),qty=el('input',{type:'number',min:1,max:CFG.maxQty,value:1}),btn=el('button',{textContent:'Đặt vé'}),out=el('div');
+  btn.onclick=async()=>{
+    const e=sel.value,q=+qty.value;
+    if(!Number.isInteger(q)||q<1||q>CFG.maxQty)return show(out,'err','Số lượng phải từ 1 đến '+CFG.maxQty+'.');
+    if(!attempt||attempt.e!==e||attempt.q!==q)attempt={id:crypto.randomUUID(),e,q};
+    btn.disabled=true;show(out,'','Đang xử lý…');
+    let r;
+    for(const d of [0,600,1500,3000]){
+      await new Promise(f=>setTimeout(f,d));
+      r=await api('/bookings',{eventId:e,quantity:q,bookingId:attempt.id});
+      if(r.s!==503&&r.s!==0)break;
+    }
+    btn.disabled=false;
+    if(r.s===202||r.s===200){
+      const h=hist();if(!h.some(x=>x.id===attempt.id))saveHist([{id:attempt.id,e,q,t:new Date().toISOString()},...h]);
+      attempt=null;show(out,'ok','Đã nhận yêu cầu đặt vé. Vé sẽ gửi qua email trong ít phút; mã QR nằm ở mục "Vé của tôi".');
+    }else if(r.s===409&&r.j.error==='SOLD_OUT_OR_UNAVAILABLE'){attempt=null;show(out,'err','Hết vé hoặc sự kiện không mở bán.')}
+    else if(r.s===401)logout();
+    else if(r.s===403)show(out,'err','Yêu cầu bị từ chối hoặc gửi quá nhiều lần. Hãy thử lại sau ít phút.');
+    else if(r.s===400||r.s===409){attempt=null;show(out,'err','Thông tin đặt vé không hợp lệ'+(r.j.error?' ('+r.j.error+')':'')+'.')}
+    else show(out,'warn','Hệ thống đang bận. Bấm "Đặt vé" lần nữa để thử lại; bạn sẽ không bị trừ vé hai lần.');
+  };
+  return card('Đặt vé',lab('Sự kiện',sel),lab('Số lượng',qty),btn,out);
+}
+
+/* ---- Trang vé của tôi ---- */
+function qrBox(id){
+  if(typeof qrcode==='undefined')return el('p',{className:'err',textContent:'Không tải được thư viện tạo mã QR.'});
+  const q=qrcode(0,'M');q.addData(id);q.make();
+  return el('div',{className:'tk'},el('img',{src:q.createDataURL(6,2),alt:'Mã QR của vé '+id}),el('code',{textContent:id}));
+}
+function pageTickets(){
+  const inp=el('input',{placeholder:'Dán mã vé trong email'}),out=el('div'),list=el('div'),h=hist();
+  const btn=el('button',{className:'alt',textContent:'Tạo mã QR',onclick:()=>{
+    const id=inp.value.trim().toLowerCase();
+    if(!TID.test(id))return show(out,'err','Mã vé không đúng định dạng.');
+    out.className='';out.textContent='';list.prepend(qrBox(id));inp.value='';
+  }});
+  h.forEach(b=>{
+    const box=el('div',{},el('h3',{textContent:nm(b.e)+' × '+b.q+' – '+new Date(b.t).toLocaleString('vi-VN')}));
+    for(let i=1;i<=b.q;i++)box.append(qrBox(b.id+'-'+i));
+    list.append(box);
+  });
+  return el('div',{},card('Thêm vé bằng mã',lab('Mã vé',inp),btn,out),
+    h.length?el('h2',{textContent:'Vé đã đặt trên thiết bị này'}):el('p',{className:'mut',textContent:'Chưa có vé nào. Đặt vé ở mục "Đặt vé" trước.'}),list);
+}
+
+/* ---- Trang check-in (nhân viên) ---- */
+function pageCheckin(){
+  const sel=el('select',{},...evOpts()),inp=el('input',{placeholder:'Hoặc nhập mã vé'}),out=el('div'),vid=el('video',{playsInline:true,muted:true}),
+    cam=el('button',{textContent:'Bật camera quét QR'});
+  let stream=null,busy=false;
+  const stop=()=>{if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;vid.srcObject=null;cam.textContent='Bật camera quét QR'};
+  onLeave=stop;
+  async function check(raw){
+    const id=(raw||'').trim().toLowerCase();
+    if(!TID.test(id))return show(out,'err','Mã không đúng định dạng vé.');
+    busy=true;show(out,'','Đang kiểm tra…');
+    const r=await api('/checkin',{ticketId:id,eventId:sel.value});
+    if(r.s===401)return logout();
+    const m={VALID:['ok','HỢP LỆ – cho vào'],
+      ALREADY_USED:['warn','VÉ ĐÃ SỬ DỤNG'+(r.j.usedAt?' lúc '+new Date(r.j.usedAt).toLocaleString('vi-VN'):'')],
+      INVALID:['err','VÉ KHÔNG HỢP LỆ cho sự kiện này'],FORBIDDEN:['err','Tài khoản không có quyền check-in']}[r.j.result];
+    m?show(out,m[0],m[1]+' ('+id.slice(0,8)+'…)'):show(out,'err','Lỗi hệ thống hoặc bị chặn. Hãy thử lại.');
+    setTimeout(()=>busy=false,2500);
+  }
+  cam.onclick=async()=>{
+    if(stream)return stop();
+    if(typeof jsQR==='undefined')return show(out,'err','Không tải được thư viện quét QR. Hãy nhập mã tay.');
+    try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}})}
+    catch{return show(out,'err','Không mở được camera. Hãy cấp quyền hoặc nhập mã tay.')}
+    vid.srcObject=stream;await vid.play();cam.textContent='Tắt camera';
+    const c=document.createElement('canvas'),x=c.getContext('2d',{willReadFrequently:true});
+    (function tick(){
+      if(!stream)return;
+      if(!busy&&vid.videoWidth){
+        c.width=vid.videoWidth;c.height=vid.videoHeight;x.drawImage(vid,0,0);
+        const d=x.getImageData(0,0,c.width,c.height),k=jsQR(d.data,c.width,c.height);
+        if(k&&k.data)check(k.data);
+      }
+      setTimeout(tick,200);
+    })();
+  };
+  const go=el('button',{className:'alt',textContent:'Kiểm tra mã nhập tay',onclick:()=>check(inp.value)});
+  return card('Check-in',lab('Sự kiện đang soát vé',sel),cam,vid,lab('Mã vé',inp),go,out);
+}
+
+/* ---- Điều hướng ---- */
+let onLeave=()=>{};
+function render(){
+  onLeave();onLeave=()=>{};
+  const c=claims(),app=$('#app'),nav=$('#nav'),who=$('#who');
+  nav.replaceChildren();who.replaceChildren();app.replaceChildren();
+  if(!c){
+    app.append(card('Đăng nhập',el('p',{textContent:'Đăng nhập hoặc đăng ký để đặt vé.'}),el('button',{textContent:'Đăng nhập / Đăng ký',onclick:login})));
+    return;
+  }
+  const staff=(c['cognito:groups']||[]).some(g=>g==='staff'||g==='admin');
+  const routes={'#/book':['Đặt vé',pageBook],'#/tickets':['Vé của tôi',pageTickets]};
+  if(staff)routes['#/checkin']=['Check-in',pageCheckin];
+  const h=routes[location.hash]?location.hash:'#/book';
+  for(const k in routes)nav.append(el('a',{href:k,textContent:routes[k][0],style:k===h?'font-weight:700':''}));
+  who.append(el('span',{textContent:(c.email||'')+' · '}),el('a',{href:'#',textContent:'Thoát',onclick:e=>{e.preventDefault();logout()}}));
+  app.append(routes[h][1]());
+}
+addEventListener('hashchange',render);
+(async()=>{try{await callback()}catch{}render()})();
+</script>
+</body>
+</html>
